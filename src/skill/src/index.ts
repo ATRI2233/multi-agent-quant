@@ -6,16 +6,57 @@
  *   weekly: 回顾命中率 → 提炼经验 → 调整权重 → 输出周报
  *   analyze: 单标的深度分析
  *
- * 通过 MCP 客户端调用 fin-agent-mcp-server 的 Tools
+ * 通过标准 MCP SDK 调用 fin-agent-mcp-server 的 Tools
  */
 
-import ZAI from "z-ai-web-dev-sdk";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { fileURLToPath } from "url";
+import path from "path";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 // ── MCP 客户端配置 ────────────────────────────────────────
-const MCP_SERVER_COMMAND = "node";
-const MCP_SERVER_ARGS = ["../fin-agent-mcp-server/dist/index.js"];
+
+function getProjectRoot(): string {
+  return path.resolve(__dirname, "..", "..", "..");
+}
+
+let mcpClient: Client | null = null;
+let mcpTransport: StdioClientTransport | null = null;
+
+async function getMCPClient(): Promise<Client> {
+  if (mcpClient) return mcpClient;
+
+  const root = getProjectRoot();
+  mcpTransport = new StdioClientTransport({
+    command: "node",
+    args: [path.join(root, "src", "mcp-server", "dist", "index.js")],
+    env: process.env as Record<string, string>,
+    stderr: "pipe",
+  });
+
+  mcpClient = new Client(
+    { name: "fin-agent-skill", version: "1.0.0" },
+    { capabilities: {} }
+  );
+
+  await mcpClient.connect(mcpTransport);
+  console.error("[skill] 已连接 fin-agent-mcp-server");
+  return mcpClient;
+}
+
+async function disconnectMCP(): Promise<void> {
+  if (mcpClient) {
+    try { await mcpClient.close(); } catch {}
+    mcpClient = null;
+    mcpTransport = null;
+  }
+}
 
 // ── 类型定义 ──────────────────────────────────────────────
+
 interface DailyReport {
   date: string;
   market_snapshot: any;
@@ -30,6 +71,32 @@ interface DailyReport {
   summary: string;
 }
 
+// ── MCP Tool 调用 ─────────────────────────────────────────
+
+async function callMCPTool(toolName: string, args: any): Promise<any> {
+  try {
+    const client = await getMCPClient();
+    const result = await client.callTool({ name: toolName, arguments: args });
+
+    // 解析 MCP 返回格式
+    if (result?.content && Array.isArray(result.content)) {
+      const texts = result.content
+        .filter((c: any) => c.type === "text" && c.text != null)
+        .map((c: any) => c.text);
+      if (texts.length === 1) {
+        try { return JSON.parse(texts[0]); } catch { return texts[0]; }
+      }
+      if (texts.length > 1) {
+        return texts.map((t: string) => { try { return JSON.parse(t); } catch { return t; } });
+      }
+    }
+    return result;
+  } catch (err: any) {
+    console.error(`  [MCP] ${toolName} 调用失败: ${err.message}`);
+    return null;
+  }
+}
+
 // ── 主流程 ────────────────────────────────────────────────
 
 async function daily(): Promise<void> {
@@ -37,8 +104,6 @@ async function daily(): Promise<void> {
   console.log("  金融分析 Agent — 每日报告");
   console.log(`  ${new Date().toISOString().split("T")[0]}`);
   console.log("═══════════════════════════════════════════\n");
-
-  const zai = await ZAI.create();
 
   // ── Step 1: 市场快照 ──────────────────────────────────
   console.log("📊 Step 1: 获取市场快照...");
@@ -70,13 +135,11 @@ async function daily(): Promise<void> {
   for (const ticker of topSectorTickers.slice(0, 5)) {
     console.log(`  分析 ${ticker}...`);
 
-    // 多信号融合
     const fusion = await callMCPTool("signal_fusion", {
       symbol: ticker,
       timeframe: "1m",
     });
 
-    // 一致性校验
     const consistency = await callMCPTool("consistency_check", {
       symbol: ticker,
       current_direction: fusion?.direction || "neutral",
@@ -85,7 +148,7 @@ async function daily(): Promise<void> {
 
     topPicks.push({
       symbol: ticker,
-      name: ticker, // 实际应从数据获取
+      name: ticker,
       fusion_result: fusion,
       consistency,
     });
@@ -95,18 +158,14 @@ async function daily(): Promise<void> {
 
   // ── Step 4: 经验学习 ──────────────────────────────────
   console.log("\n🧠 Step 4: 经验学习...");
-  const experience = await callMCPTool("experience_learn", {
-    mode: "daily_review",
-  });
-  if (experience?.pattern_insights) {
-    for (const insight of experience.pattern_insights) {
-      console.log(`  💡 ${insight}`);
-    }
+  const experience = await callMCPTool("experience_summary", { days: 7 });
+  if (experience?.summary) {
+    console.log(`  ${experience.summary}`);
   }
 
   // ── Step 5: 生成报告 ──────────────────────────────────
   console.log("\n📝 Step 5: 生成分析报告...");
-  const report = await generateReport(zai, {
+  const report = generateReport({
     date: new Date().toISOString().split("T")[0],
     market_snapshot: marketSnapshot,
     sector_rotation: sectorRotation,
@@ -123,14 +182,18 @@ async function weekly(): Promise<void> {
   console.log("  金融分析 Agent — 周度总结");
   console.log("═══════════════════════════════════════════\n");
 
-  const experience = await callMCPTool("experience_learn", { mode: "weekly_summary" });
-  console.log("周度命中率:", experience?.weekly_performance?.hit_rate || "N/A");
-  console.log("活跃规则数:", experience?.active_rules || 0);
+  const experience = await callMCPTool("experience_summary", { days: 7 });
+  if (experience?.summary) {
+    console.log(experience.summary);
+  }
 
-  if (experience?.recommendations) {
-    console.log("\n建议:");
-    for (const r of experience.recommendations) {
-      console.log(`  • ${r}`);
+  const rules = await callMCPTool("rule_manage", { action: "list" });
+  if (rules?.rules) {
+    console.log(`\n活跃规则: ${rules.rules.length} 条`);
+    for (const r of rules.rules.slice(0, 10)) {
+      const total = r.hit_count + r.miss_count;
+      const rate = total > 0 ? Math.round((r.hit_count / total) * 100) : "?";
+      console.log(`  · ${r.rule} (置信度${(r.confidence * 100).toFixed(0)}%, 验证${rate}%)`);
     }
   }
 }
@@ -138,25 +201,19 @@ async function weekly(): Promise<void> {
 async function analyze(symbol: string): Promise<void> {
   console.log(`\n🔍 深度分析: ${symbol}\n`);
 
-  // 多信号融合
   const fusion = await callMCPTool("signal_fusion", {
     symbol,
     timeframe: "1m",
   });
 
-  // 技术位
-  const techLevels = await callMCPTool("technical_levels", {
-    ticker: symbol,
-  });
+  const techLevels = await callMCPTool("technical_levels", { ticker: symbol });
 
-  // 一致性
   const consistency = await callMCPTool("consistency_check", {
     symbol,
     current_direction: fusion?.direction || "neutral",
     current_confidence: fusion?.confidence || 50,
   });
 
-  // 输出
   console.log("═══ 融合结果 ═══");
   console.log(`方向: ${fusion?.direction}`);
   console.log(`置信度: ${fusion?.confidence}%`);
@@ -195,110 +252,62 @@ async function analyze(symbol: string): Promise<void> {
   }
 }
 
-// ── MCP Tool 调用（通过 ZAI SDK）──────────────────────────
-// 实际部署时通过 MCP 协议调用，这里用简化版本
+// ── 报告生成（纯模板，不依赖 LLM）────────────────────────
 
-async function callMCPTool(toolName: string, args: any): Promise<any> {
-  try {
-    const zai = await ZAI.create();
-    // 通过 z-ai-web-dev-sdk 调用 MCP Tool
-    const result = await (zai.functions.invoke as any)("mcp_call", {
-      server: "fin-agent-mcp-server",
-      tool: toolName,
-      arguments: args,
-    });
-    return result;
-  } catch {
-    // MCP 不可用时，直接调用 Finance API 作为降级
-    console.log(`  [降级] MCP ${toolName} 不可用，使用直接 API 调用`);
-    return await fallbackCall(toolName, args);
-  }
-}
+function generateReport(data: DailyReport): string {
+  const parts: string[] = [];
 
-// ── 降级方案：直接调用 Finance API ────────────────────────
+  parts.push(`📊 ${data.date} 每日分析报告`);
+  parts.push("═".repeat(50));
 
-async function fallbackCall(toolName: string, args: any): Promise<any> {
-  const GATEWAY_URL = process.env.GATEWAY_URL || "https://internal-api.z.ai";
-  const API_PREFIX = process.env.API_PREFIX || "/external/finance";
-
-  async function fetchAPI(endpoint: string): Promise<any> {
-    const url = `${GATEWAY_URL}${API_PREFIX}${endpoint}`;
-    const res = await fetch(url, { headers: { "X-Z-AI-From": "Z" } });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return (data as any)?.body || data;
-  }
-
-  switch (toolName) {
-    case "market_snapshot": {
-      const indices = args.indices || ["^IXIC", "^GSPC", "^DJI"];
-      const data = await fetchAPI(`/v1/markets/stock/quotes?ticker=${indices.join(",")}`);
-      return { indices: data };
+  // 市场概况
+  if (data.market_snapshot?.indices) {
+    parts.push("\n【市场概况】");
+    const idx = data.market_snapshot.indices;
+    if (idx.regularMarketPrice?.raw) {
+      parts.push(`  标普500: ${idx.regularMarketPrice.raw}`);
     }
-    case "sector_rotation": {
-      const etfs = "XLK,XLF,XLE,XLV,XLY,XLP,XLI,XLU,XLB,XLRE,XLC";
-      const data = await fetchAPI(`/v1/markets/stock/quotes?ticker=${etfs}`);
-      return { all_sectors: data };
-    }
-    case "signal_fusion": {
-      const quote = await fetchAPI(`/v1/markets/quote?ticker=${args.symbol}&type=STOCKS`);
-      const news = await fetchAPI(`/v2/markets/news?ticker=${args.symbol}`);
-      return {
-        symbol: args.symbol,
-        direction: "neutral",
-        confidence: 30,
-        weighted_score: 0,
-        action_plan: { entry_price: 0, target_price: 0, stop_loss: 0, position_size_pct: 0, timeframe: args.timeframe, risk_reward_ratio: 0 },
-        signals: [],
-        key_factors: ["降级模式：数据不完整"],
-        warnings: ["MCP 服务器不可用，结果仅供参考"],
-      };
-    }
-    default:
-      return null;
   }
-}
 
-// ── 报告生成 ──────────────────────────────────────────────
-
-async function generateReport(zai: ZAI, data: DailyReport): Promise<string> {
-  const prompt = `你是一位专业的金融分析师。基于以下数据，生成一份简洁的每日分析报告：
-
-市场快照: ${JSON.stringify(data.market_snapshot?.indices || {}).slice(0, 500)}
-板块轮动: ${JSON.stringify(data.sector_rotation?.top_sectors || []).slice(0, 500)}
-热门标的: ${data.top_picks.map((p) => `${p.symbol}: ${p.fusion_result?.direction}(${p.fusion_result?.confidence}%)`).join(", ")}
-经验洞察: ${JSON.stringify(data.experience_updates?.pattern_insights || []).slice(0, 300)}
-
-请输出：
-1. 今日市场概况（2-3句）
-2. 强势板块与逻辑（每个板块1句）
-3. 推荐关注标的及操作建议（含入场/目标/止损）
-4. 风险提示
-5. 一致性提醒（如有方向翻转）`;
-
-  try {
-    const completion = await zai.chat.completions.create({
-      messages: [
-        { role: "system", content: "你是专业金融分析师，输出简洁、数据驱动、不废话。" },
-        { role: "user", content: prompt },
-      ],
-      temperature: 0.3,
-    });
-    return completion.choices[0]?.message?.content || "报告生成失败";
-  } catch {
-    return "报告生成失败（LLM 不可用）";
+  // 板块轮动
+  if (data.sector_rotation?.top_sectors) {
+    parts.push("\n【强势板块】");
+    for (const s of data.sector_rotation.top_sectors.slice(0, 3)) {
+      parts.push(`  ${s.name}(${s.ticker}): RS=${s.relative_strength?.toFixed(2) || "N/A"}`);
+    }
   }
+
+  // 热门标的
+  if (data.top_picks.length > 0) {
+    parts.push("\n【推荐关注】");
+    for (const p of data.top_picks) {
+      const dir = p.fusion_result?.direction || "N/A";
+      const conf = p.fusion_result?.confidence || 0;
+      const cons = p.consistency?.consistency_score || 0;
+      parts.push(`  ${p.symbol}: ${dir}(${conf}%) 一致性${cons}/100`);
+
+      if (p.fusion_result?.action_plan) {
+        const ap = p.fusion_result.action_plan;
+        parts.push(`    入场${ap.entry_price} 目标${ap.target_price} 止损${ap.stop_loss} 仓位${ap.position_size_pct}%`);
+      }
+    }
+  }
+
+  // 经验洞察
+  if (data.experience_updates?.summary) {
+    parts.push(`\n【经验回顾】\n  ${data.experience_updates.summary}`);
+  }
+
+  return parts.join("\n");
 }
 
 // ── 辅助函数 ──────────────────────────────────────────────
 
 function getTopSectorTickers(sectorRotation: any): string[] {
   if (!sectorRotation?.top_sectors) {
-    // 默认热门标的
     return ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA"];
   }
 
-  // 根据强势板块选择代表性标的
   const sectorStocks: Record<string, string[]> = {
     XLK: ["AAPL", "MSFT", "NVDA", "AVGO", "AMD"],
     XLF: ["JPM", "BAC", "GS", "MS"],
@@ -327,25 +336,29 @@ async function main() {
   const command = process.argv[2];
   const arg = process.argv[3];
 
-  switch (command) {
-    case "daily":
-      await daily();
-      break;
-    case "weekly":
-      await weekly();
-      break;
-    case "analyze":
-      if (!arg) {
-        console.error("用法: fin-agent analyze <TICKER>");
-        process.exit(1);
-      }
-      await analyze(arg);
-      break;
-    default:
-      console.log("用法: fin-agent <daily|weekly|analyze>");
-      console.log("  daily   — 每日分析报告");
-      console.log("  weekly  — 周度总结");
-      console.log("  analyze — 个股深度分析");
+  try {
+    switch (command) {
+      case "daily":
+        await daily();
+        break;
+      case "weekly":
+        await weekly();
+        break;
+      case "analyze":
+        if (!arg) {
+          console.error("用法: fin-agent analyze <TICKER>");
+          process.exit(1);
+        }
+        await analyze(arg);
+        break;
+      default:
+        console.log("用法: fin-agent <daily|weekly|analyze>");
+        console.log("  daily   — 每日分析报告");
+        console.log("  weekly  — 周度总结");
+        console.log("  analyze — 个股深度分析");
+    }
+  } finally {
+    await disconnectMCP();
   }
 }
 

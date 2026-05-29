@@ -78,9 +78,6 @@ vite_err.txt
 vite_out.txt
 
 # Build artifacts
-opencode-plugin/web/server/dist/
-opencode-plugin/web/dist/
-opencode-plugin/dist/
 
 # Deployment package (rebuild from source)
 deploy/

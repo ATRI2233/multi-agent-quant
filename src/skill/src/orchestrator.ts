@@ -2,7 +2,7 @@
  * 多 Agent 调度器 — 8 Agent 并行协作
  *
  * 流程：
- *   1. 解析 agent 配置（src/skill/agents/*.md）
+ *   1. 解析 agent 配置（src/config/agents/*.md）
  *   2. 并行执行 Agent 1-7（各自调用白名单内的 MCP 工具）
  *   3. 收集结果传入 Agent 8（Fusion Brain 做融合计算）
  *   4. 输出最终结果
@@ -12,7 +12,12 @@
 
 import * as fs from "fs";
 import * as path from "path";
-import ZAI from "z-ai-web-dev-sdk";
+import { fileURLToPath } from "url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 // ── 类型定义 ──────────────────────────────────────────────
 
@@ -29,6 +34,83 @@ interface AgentResult {
   symbol: string;
   market: string;
   [key: string]: any;
+}
+
+interface ConnectedServer {
+  client: Client;
+  transport: StdioClientTransport;
+}
+
+// ── MCP 服务器配置 ────────────────────────────────────────
+
+function getProjectRoot(): string {
+  return path.resolve(__dirname, "..", "..", "..");
+}
+
+function getMCPCommands(): Record<string, { command: string; args: string[]; env?: Record<string, string> }> {
+  const root = getProjectRoot();
+  return {
+    "fin-agent": {
+      command: "node",
+      args: [path.join(root, "src", "mcp-server", "dist", "index.js")],
+    },
+    "ashare": {
+      command: "python3",
+      args: [path.join(root, "src", "mcp-servers", "ashare", "ashare_mcp_server.py")],
+    },
+    "fred": {
+      command: "node",
+      args: [path.join(root, "src", "mcp-servers", "fred", "build", "index.js")],
+    },
+    "risk": {
+      command: "python3",
+      args: [path.join(root, "src", "mcp-servers", "risk", "risk_mcp_server.py")],
+    },
+    "sec-edgar": {
+      command: "python3",
+      args: [path.join(root, "src", "mcp-servers", "sec-edgar", "sec_edgar_mcp", "server.py")],
+    },
+  };
+}
+
+// ── MCP 客户端管理器（惰性连接）────────────────────────────
+
+const connectedServers = new Map<string, ConnectedServer>();
+
+async function getOrCreateClient(serverName: string): Promise<ConnectedServer> {
+  const existing = connectedServers.get(serverName);
+  if (existing) return existing;
+
+  const commands = getMCPCommands();
+  const config = commands[serverName];
+  if (!config) throw new Error(`未知 MCP 服务器: ${serverName}`);
+
+  const transport = new StdioClientTransport({
+    command: config.command,
+    args: config.args,
+    env: { ...process.env, ...config.env },
+    stderr: "pipe",
+  });
+
+  const client = new Client(
+    { name: "fin-agent-orchestrator", version: "1.0.0" },
+    { capabilities: {} }
+  );
+
+  await client.connect(transport);
+  const entry: ConnectedServer = { client, transport };
+  connectedServers.set(serverName, entry);
+  console.error(`[orchestrator] 已连接 MCP 服务器: ${serverName}`);
+  return entry;
+}
+
+async function disconnectAll(): Promise<void> {
+  for (const [name, entry] of connectedServers) {
+    try {
+      await entry.client.close();
+    } catch {}
+  }
+  connectedServers.clear();
 }
 
 // ── 工具到 MCP Server 路由表 ──────────────────────────────
@@ -126,7 +208,6 @@ function parseAgentConfig(filePath: string): AgentConfig {
   const toolSection = content.split(/## 可用工具/)[1]?.split(/## /)[0] || "";
   while ((match = toolPattern.exec(toolSection)) !== null) {
     const tool = match[1];
-    // 过滤掉非工具名的反引号内容
     if (TOOL_SERVER_MAP[tool] && !tools.includes(tool)) {
       tools.push(tool);
     }
@@ -136,10 +217,9 @@ function parseAgentConfig(filePath: string): AgentConfig {
 }
 
 function loadAllAgents(): AgentConfig[] {
-  const agentsDir = path.join(__dirname, "..", "agents");
+  const agentsDir = path.join(__dirname, "..", "..", "config", "agents");
   const files = fs.readdirSync(agentsDir).filter((f) => f.endsWith(".md") && f !== "README.md");
 
-  // 按 agent 编号排序（macro-scout=1, sector-rotator=2, ...）
   const order = [
     "macro-scout",
     "sector-rotator",
@@ -161,7 +241,7 @@ function loadAllAgents(): AgentConfig[] {
   return agents;
 }
 
-// ── MCP 工具调用（通过 ZAI SDK）──────────────────────────
+// ── MCP 工具调用（标准 MCP SDK）──────────────────────────
 
 async function callTool(toolName: string, args: any): Promise<any> {
   const server = TOOL_SERVER_MAP[toolName];
@@ -170,12 +250,21 @@ async function callTool(toolName: string, args: any): Promise<any> {
   }
 
   try {
-    const zai = await ZAI.create();
-    const result = await (zai.functions.invoke as any)("mcp_call", {
-      server,
-      tool: toolName,
-      arguments: args,
-    });
+    const { client } = await getOrCreateClient(server);
+    const result = await client.callTool({ name: toolName, arguments: args });
+
+    // 解析 MCP 返回格式：{ content: [{ type: "text", text: "..." }] }
+    if (result?.content && Array.isArray(result.content)) {
+      const texts = result.content
+        .filter((c: any) => c.type === "text" && c.text != null)
+        .map((c: any) => c.text);
+      if (texts.length === 1) {
+        try { return JSON.parse(texts[0]); } catch { return texts[0]; }
+      }
+      if (texts.length > 1) {
+        return texts.map((t: string) => { try { return JSON.parse(t); } catch { return t; } });
+      }
+    }
     return result;
   } catch (err: any) {
     console.error(`  [${toolName}] 调用失败: ${err.message}`);
@@ -185,7 +274,6 @@ async function callTool(toolName: string, args: any): Promise<any> {
 
 // ── Agent 执行器 ──────────────────────────────────────────
 
-// 每个 agent 的工具调用逻辑（根据 agent 角色决定调用哪些工具、传什么参数）
 async function runAgent(
   agent: AgentConfig,
   symbol: string,
@@ -204,7 +292,6 @@ async function runAgent(
   try {
     switch (agent.name) {
       case "macro-scout": {
-        // Agent 1: 宏观环境
         const calls: Promise<any>[] = [];
         if (isCN) {
           calls.push(callTool("ashare_market_snapshot", {}));
@@ -224,7 +311,6 @@ async function runAgent(
       }
 
       case "sector-rotator": {
-        // Agent 2: 板块轮动
         const calls: Promise<any>[] = [];
         if (isCN) {
           calls.push(callTool("ashare_fund_flow", { symbol }));
@@ -245,17 +331,15 @@ async function runAgent(
       }
 
       case "sentiment-decoder": {
-        // Agent 3: 新闻情绪
         if (isCN) {
           result.news = await callTool("ashare_news_sentiment", { symbol });
         } else {
-          result.news = await callTool("news_sentiment", { symbol });
+          result.news = await callTool("news_sentiment", symbol);
         }
         break;
       }
 
       case "technical-chartist": {
-        // Agent 4: 技术形态
         if (isCN) {
           const [tech, quote] = await Promise.all([
             callTool("ashare_technical_levels", { symbol }),
@@ -270,15 +354,14 @@ async function runAgent(
       }
 
       case "fundamental-auditor": {
-        // Agent 5: 基本面
         const calls: Promise<any>[] = [];
         if (isCN) {
           calls.push(callTool("ashare_fundamental_scan", { symbol }));
         } else {
-          calls.push(callTool("fundamental_scan", { symbol }));
-          calls.push(callTool("analyst_ratings", { symbol }));
-          calls.push(callTool("earnings_calendar", { symbol }));
-          calls.push(callTool("sec_filings", { symbol }));
+          calls.push(callTool("fundamental_scan", symbol));
+          calls.push(callTool("analyst_ratings", symbol));
+          calls.push(callTool("earnings_calendar", symbol));
+          calls.push(callTool("sec_filings", symbol));
         }
         const results = await Promise.all(calls);
         if (isCN) {
@@ -293,14 +376,13 @@ async function runAgent(
       }
 
       case "smart-money-hound": {
-        // Agent 6: 聪明钱
         const calls: Promise<any>[] = [];
         if (isCN) {
           calls.push(callTool("ashare_fund_flow", { symbol }));
           calls.push(callTool("ashare_lhb", { symbol }));
         } else {
-          calls.push(callTool("insider_trading", { symbol }));
-          calls.push(callTool("institutional_flow", { symbol }));
+          calls.push(callTool("insider_trading", symbol));
+          calls.push(callTool("institutional_flow", symbol));
         }
         const results = await Promise.all(calls);
         if (isCN) {
@@ -314,12 +396,11 @@ async function runAgent(
       }
 
       case "risk-gatekeeper": {
-        // Agent 7: 风控
         const calls: Promise<any>[] = [];
-        calls.push(callTool("risk_gauge", { symbol }));
-        calls.push(callTool("position_sizing", { symbol }));
+        calls.push(callTool("risk_gauge", symbol));
+        calls.push(callTool("position_sizing", symbol));
         if (!isCN) {
-          calls.push(callTool("options_greeks", { symbol }));
+          calls.push(callTool("options_greeks", symbol));
         }
         const results = await Promise.all(calls);
         result.risk = results[0];
@@ -329,7 +410,6 @@ async function runAgent(
       }
 
       case "fusion-brain": {
-        // Agent 8: 不单独运行，由调度器传入其他 agent 的结果
         break;
       }
     }
@@ -348,10 +428,8 @@ async function runFusionBrain(
   market: string,
   agentResults: Record<string, AgentResult>
 ): Promise<any> {
-  // 查历史
   const history = await callTool("memory_recall", { symbol });
 
-  // 构造融合输入
   const fusionInput = {
     symbol,
     market,
@@ -367,14 +445,12 @@ async function runFusionBrain(
     history: history || null,
   };
 
-  // 调用信号融合
   const fusion = await callTool("signal_fusion", {
     symbol,
     timeframe: "1m",
     ...fusionInput,
   });
 
-  // 一致性校验
   const consistency = await callTool("consistency_check", {
     symbol,
     current_direction: fusion?.direction || "neutral",
@@ -400,7 +476,6 @@ async function orchestrate(symbol: string, market: string): Promise<void> {
   console.log(`  ${new Date().toISOString()}`);
   console.log("═".repeat(60));
 
-  // 加载 agent 配置
   const agents = loadAllAgents();
   const fusionBrain = agents.find((a) => a.name === "fusion-brain");
   const dataAgents = agents.filter((a) => a.name !== "fusion-brain");
@@ -435,7 +510,6 @@ async function orchestrate(symbol: string, market: string): Promise<void> {
   const parallelTime = Date.now() - startTime;
   console.log(`\n  Agent 1-7 全部完成，耗时 ${parallelTime}ms（并行）`);
 
-  // 整理结果
   const agentResults: Record<string, AgentResult> = {};
   for (const r of results) {
     agentResults[r.agent] = r;
@@ -452,12 +526,11 @@ async function orchestrate(symbol: string, market: string): Promise<void> {
 
   console.log(`  Fusion Brain 完成 (${fusionTime}ms)`);
 
-  // ── Step 3: 输出全部 8 个 Agent 结果 ────────────────────
+  // ── Step 3: 输出全部结果 ────────────────────────────────
   console.log(`\n${"═".repeat(60)}`);
   console.log(`  全部 Agent 输出 — ${symbol} (${market})`);
   console.log("═".repeat(60));
 
-  // Agent 1-7 各自输出
   for (const r of results) {
     const idx = dataAgents.findIndex((a) => a.name === r.agent) + 1;
     console.log(`\n${"─".repeat(60)}`);
@@ -466,7 +539,6 @@ async function orchestrate(symbol: string, market: string): Promise<void> {
     console.log(JSON.stringify(r, null, 2));
   }
 
-  // Agent 8 输出
   console.log(`\n${"─".repeat(60)}`);
   console.log(`Agent 8 — fusion-brain (${fusionTime}ms)`);
   console.log("─".repeat(60));
@@ -492,7 +564,11 @@ async function main() {
     process.exit(1);
   }
 
-  await orchestrate(symbol, market);
+  try {
+    await orchestrate(symbol, market);
+  } finally {
+    await disconnectAll();
+  }
 }
 
 main().catch((err) => {

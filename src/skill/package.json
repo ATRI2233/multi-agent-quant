@@ -12,7 +12,7 @@
     "orchestrate": "ts-node src/orchestrator.ts"
   },
   "dependencies": {
-    "z-ai-web-dev-sdk": "latest"
+    "@modelcontextprotocol/sdk": "^1.25.3"
   },
   "devDependencies": {
     "typescript": "^5.3.0",
